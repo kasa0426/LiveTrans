@@ -25,26 +25,41 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
+import org.json.JSONArray
 import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
-import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
+/**
+ * 再生中アプリの音声 → VAD(区切り) → SenseVoice(言語自動判定+認識) → 翻訳(Gemini or ML Kit)
+ */
 class CaptionService : Service() {
     private val main = Handler(Looper.getMainLooper())
+    private val net = Executors.newSingleThreadExecutor()
     private var projection: MediaProjection? = null
     @Volatile private var running = false
     private lateinit var wm: WindowManager
     private lateinit var overlay: TextView
-    private lateinit var translator: Translator
+    private val mlkit = HashMap<String, Translator>()
     private val lines = ArrayDeque<String>()
-    private var partial = ""
+    private val history = ArrayDeque<String>() // Geminiに渡す直前の文脈
+    private var hearing = false
+    private var geminiKey = ""
 
     override fun onBind(i: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (running || intent == null) return START_NOT_STICKY
         startForegroundNotice()
+        geminiKey = getSharedPreferences("cfg", MODE_PRIVATE).getString("gemini", "")!!.trim()
         val code = intent.getIntExtra("code", 0)
         @Suppress("DEPRECATION") val data = intent.getParcelableExtra<Intent>("data")!!
         projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data).apply {
@@ -53,18 +68,9 @@ class CaptionService : Service() {
             }, main)
         }
         showOverlay()
-        show("翻訳モデル準備中…（初回のみ数十秒）")
-
-        translator = Translation.getClient(
-            TranslatorOptions.Builder()
-                .setSourceLanguage(TranslateLanguage.CHINESE)
-                .setTargetLanguage(TranslateLanguage.JAPANESE)
-                .build()
-        )
+        show("準備中…（初回は翻訳モデルのDLで数十秒）")
         running = true
-        translator.downloadModelIfNeeded()
-            .addOnSuccessListener { Thread { listenLoop() }.start() }
-            .addOnFailureListener { show("翻訳モデルの取得に失敗: ${it.message}") }
+        Thread { listenLoop() }.start()
         return START_NOT_STICKY
     }
 
@@ -78,7 +84,6 @@ class CaptionService : Service() {
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
-    // 上下にドラッグできる字幕帯
     @SuppressLint("ClickableViewAccessibility")
     private fun showOverlay() {
         wm = getSystemService(WindowManager::class.java)
@@ -110,92 +115,146 @@ class CaptionService : Service() {
         wm.addView(overlay, lp)
     }
 
-    // 再生中アプリの音声 → Vosk（中国語）→ 翻訳
     @SuppressLint("MissingPermission")
     private fun listenLoop() {
-        val model = try { Model(prepareModel()) } catch (e: Exception) {
-            show("音声モデルが見つかりません（READMEの手順2）"); return
+        val vad: Vad
+        val asr: OfflineRecognizer
+        try {
+            vad = Vad(assets, VadModelConfig(
+                sileroVadModelConfig = SileroVadModelConfig(
+                    model = "silero_vad.onnx",
+                    minSilenceDuration = 0.3f,
+                    maxSpeechDuration = 8f, // 喋り続けても8秒で区切る
+                ),
+                numThreads = 1,
+            ))
+            asr = OfflineRecognizer(assets, OfflineRecognizerConfig(
+                modelConfig = OfflineModelConfig(
+                    senseVoice = OfflineSenseVoiceModelConfig(model = "sv/model.int8.onnx", language = "auto"),
+                    tokens = "sv/tokens.txt",
+                    numThreads = 4,
+                )
+            ))
+        } catch (e: Throwable) {
+            show("音声モデルの読み込みに失敗: ${e.message}"); return
         }
-        val rec = Recognizer(model, 16000f)
+
         val cfg = AudioPlaybackCaptureConfiguration.Builder(projection!!)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             .build()
-        val fmt = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(16000)
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-            .build()
         val ar = AudioRecord.Builder()
-            .setAudioFormat(fmt)
+            .setAudioFormat(AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(16000)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build())
             .setAudioPlaybackCaptureConfig(cfg)
             .setBufferSizeInBytes(32000)
             .build()
         ar.startRecording()
-        show("聞き取り中…（YouTubeを再生してください）")
+        show(if (geminiKey.isEmpty()) "聞き取り中…（翻訳：端末内）" else "聞き取り中…（翻訳：Gemini）")
 
-        val buf = ByteArray(4096)
+        val buf = ShortArray(512)
         while (running) {
             val n = ar.read(buf, 0, buf.size)
             if (n <= 0) continue
-            if (rec.acceptWaveForm(buf, n)) {
-                finish(JSONObject(rec.result).optString("text"))
-            } else {
-                val p = clean(JSONObject(rec.partialResult).optString("partial"))
-                // 息継ぎなしで喋り続ける配信者対策：長くなったら強制で区切る
-                if (p.length > 40) finish(JSONObject(rec.finalResult).optString("text"))
-                else if (p.isNotEmpty()) main.post { partial = p; render() }
+            vad.acceptWaveform(FloatArray(n) { buf[it] / 32768f })
+            val speaking = vad.isSpeechDetected()
+            if (speaking != hearing) main.post { hearing = speaking; render() }
+            while (!vad.empty()) {
+                val seg = vad.front(); vad.pop()
+                val s = asr.createStream()
+                s.acceptWaveform(seg.samples, 16000)
+                asr.decode(s)
+                val r = asr.getResult(s)
+                s.release()
+                val lang = r.lang.replace(Regex("[<|>]"), "")
+                val text = r.text.trim()
+                if (text.length >= 2) translate(lang, text)
             }
         }
-        ar.stop(); ar.release(); rec.close(); model.close()
+        ar.stop(); ar.release(); vad.release(); asr.release()
     }
 
-    private fun clean(s: String) = s.replace(" ", "")
+    private fun label(lang: String) = when (lang) {
+        "zh" -> "中"; "yue" -> "粤"; "en" -> "英"; "ko" -> "韓"; "ja" -> "日"; else -> lang
+    }
 
-    private fun finish(raw: String) {
-        val zh = clean(raw)
-        main.post { partial = ""; render() }
-        if (zh.isEmpty()) return
-        translator.translate(zh).addOnSuccessListener { ja ->
-            lines.addLast(ja)
-            while (lines.size > 3) lines.removeFirst()
-            render()
+    private fun translate(lang: String, text: String) {
+        if (lang == "ja") { add("[日] $text"); return }
+        if (geminiKey.isNotEmpty()) {
+            net.execute {
+                val ja = runCatching { gemini(text) }.getOrNull()
+                if (ja != null) add("[${label(lang)}] $ja") else mlkitTranslate(lang, text, "※Gemini失敗")
+            }
+        } else mlkitTranslate(lang, text, "")
+    }
+
+    // Gemini（無料枠のAPIキー）：直前の文脈つきで、誤認識も補正させて訳す
+    private fun gemini(text: String): String {
+        val prompt = """以下は外国語ライブ配信（中国の露店・ショップの実況など）の音声認識結果です。
+認識ミスがあれば文脈から補正し、自然な日本語に訳してください。値段・数量・商品名は正確に。訳文のみを1〜2文で出力。
+直前の発言: ${history.joinToString(" / ")}
+今回の発言: $text"""
+        val body = JSONObject().put("contents", JSONArray().put(
+            JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+        )).toString()
+        val c = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent")
+            .openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.connectTimeout = 5000; c.readTimeout = 10000
+        c.setRequestProperty("Content-Type", "application/json")
+        c.setRequestProperty("x-goog-api-key", geminiKey)
+        c.doOutput = true
+        c.outputStream.use { it.write(body.toByteArray()) }
+        if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
+        val res = JSONObject(c.inputStream.bufferedReader().readText())
+        history.addLast(text); while (history.size > 3) history.removeFirst()
+        return res.getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
+            .getJSONArray("parts").getJSONObject(0).getString("text").trim()
+    }
+
+    private fun mlkitTranslate(lang: String, text: String, note: String) {
+        val src = when (lang) {
+            "zh", "yue" -> TranslateLanguage.CHINESE
+            "en" -> TranslateLanguage.ENGLISH
+            "ko" -> TranslateLanguage.KOREAN
+            else -> TranslateLanguage.CHINESE
         }
+        main.post {
+            val t = mlkit.getOrPut(src) {
+                Translation.getClient(TranslatorOptions.Builder()
+                    .setSourceLanguage(src).setTargetLanguage(TranslateLanguage.JAPANESE).build())
+            }
+            t.downloadModelIfNeeded()
+                .continueWithTask { t.translate(text) }
+                .addOnSuccessListener { add("[${label(lang)}] $it $note".trim()) }
+                .addOnFailureListener { add("[${label(lang)}] $text（翻訳失敗）") }
+        }
+    }
+
+    private fun add(s: String) = main.post {
+        lines.addLast(s)
+        while (lines.size > 3) lines.removeFirst()
+        render()
     }
 
     private fun render() {
         val all = lines.toMutableList()
-        if (partial.isNotEmpty()) all.add("…$partial")
+        if (hearing) all.add("🎙…")
         overlay.text = all.joinToString("\n")
     }
 
     private fun show(s: String) { main.post { overlay.text = s } }
 
-    // assets/model-cn を内部ストレージへコピー（初回のみ）
-    private fun prepareModel(): String {
-        val dst = File(filesDir, "model-cn")
-        val mark = File(dst, ".done")
-        if (!mark.exists()) { copyAsset("model-cn", dst); mark.writeText("1") }
-        return dst.absolutePath
-    }
-
-    private fun copyAsset(path: String, dst: File) {
-        val list = assets.list(path) ?: emptyArray()
-        if (list.isEmpty()) {
-            dst.parentFile?.mkdirs()
-            assets.open(path).use { i -> dst.outputStream().use { i.copyTo(it) } }
-        } else {
-            dst.mkdirs()
-            list.forEach { copyAsset("$path/$it", File(dst, it)) }
-        }
-    }
-
     override fun onDestroy() {
         running = false
         projection?.stop()
         runCatching { wm.removeView(overlay) }
-        if (::translator.isInitialized) translator.close()
+        mlkit.values.forEach { it.close() }
+        net.shutdown()
         super.onDestroy()
     }
 }

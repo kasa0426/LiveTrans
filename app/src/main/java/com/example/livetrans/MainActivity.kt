@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
+import android.widget.EditText
+import android.widget.TextView
 import android.widget.LinearLayout
 
 class MainActivity : Activity() {
@@ -16,7 +18,16 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        val start = Button(this).apply { text = "翻訳開始"; setOnClickListener { start() } }
+        val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        val key = EditText(this).apply {
+            hint = "Gemini APIキー（空なら端末内翻訳）"
+            setText(prefs.getString("gemini", ""))
+            setSingleLine()
+        }
+        val start = Button(this).apply {
+            text = "翻訳開始"
+            setOnClickListener { prefs.edit().putString("gemini", key.text.toString().trim()).apply(); start() }
+        }
         val stop = Button(this).apply {
             text = "停止"
             setOnClickListener { stopService(Intent(this@MainActivity, CaptionService::class.java)) }
@@ -24,7 +35,8 @@ class MainActivity : Activity() {
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 96, 48, 48)
-            addView(start); addView(stop)
+            addView(TextView(this@MainActivity).apply { text = "言語は自動判定（中国語・広東語・英語・韓国語）" })
+            addView(key); addView(start); addView(stop)
         })
     }
 
