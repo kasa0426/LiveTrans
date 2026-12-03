@@ -55,6 +55,7 @@ class CaptionService : Service() {
     private var hearing = false
     private var geminiKey = ""
     private var geminiModel: String? = null
+    private var useThinkOff = true // 「考える」処理を切って速くする（非対応モデルなら自動で外す）
     private val pending = ArrayList<Pair<String, String>>() // (言語, 原文) Geminiへまとめて送る
     private var lastCall = 0L
     private var pausedUntil = 0L
@@ -209,7 +210,7 @@ class CaptionService : Service() {
         try {
             add("[${label(lang)}] ${gemini(text)}")
         } catch (e: Exception) {
-            val msg = e.message ?: e.javaClass.simpleName
+            val msg = if (e is java.net.SocketTimeoutException) "応答待ちタイムアウト(30秒)" else (e.message ?: e.javaClass.simpleName)
             if (msg.startsWith("HTTP 429")) pausedUntil = now + 60_000 // 上限→1分は端末内翻訳
             add("⚠Gemini: ${msg.take(80)}")
             batch.forEach { mlkitTranslate(it.first, it.second, "※端末内") }
@@ -250,17 +251,24 @@ class CaptionService : Service() {
 認識ミスがあれば文脈から補正し、自然な日本語に訳してください。値段・数量・商品名は正確に。訳文のみを簡潔に出力。
 直前の発言: ${history.joinToString(" / ")}
 今回の発言: $text"""
+        val gen = JSONObject().put("maxOutputTokens", 300)
+        if (useThinkOff) gen.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
         val body = JSONObject().put("contents", JSONArray().put(
             JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-        )).toString()
+        )).put("generationConfig", gen).toString()
         val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
             .openConnection() as HttpURLConnection
         c.requestMethod = "POST"
-        c.connectTimeout = 5000; c.readTimeout = 15000
+        c.connectTimeout = 8000; c.readTimeout = 30000
         c.setRequestProperty("Content-Type", "application/json")
         c.setRequestProperty("x-goog-api-key", geminiKey)
         c.doOutput = true
         c.outputStream.use { it.write(body.toByteArray()) }
+        if (c.responseCode == 400 && useThinkOff) {
+            val e = errBody(c)
+            if (e.contains("thinking", true)) { useThinkOff = false; return gemini(text) }
+            throw RuntimeException("HTTP 400 $e")
+        }
         if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode} ${errBody(c)}")
         val res = JSONObject(c.inputStream.bufferedReader().readText())
         history.addLast(text); while (history.size > 3) history.removeFirst()
