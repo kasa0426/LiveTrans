@@ -37,13 +37,14 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 再生中アプリの音声 → VAD(区切り) → SenseVoice(言語自動判定+認識) → 翻訳(Gemini or ML Kit)
  */
 class CaptionService : Service() {
     private val main = Handler(Looper.getMainLooper())
-    private val net = Executors.newSingleThreadExecutor()
+    private val net = Executors.newSingleThreadScheduledExecutor()
     private var projection: MediaProjection? = null
     @Volatile private var running = false
     private lateinit var wm: WindowManager
@@ -53,6 +54,10 @@ class CaptionService : Service() {
     private val history = ArrayDeque<String>() // Geminiに渡す直前の文脈
     private var hearing = false
     private var geminiKey = ""
+    private var geminiModel: String? = null
+    private val pending = ArrayList<Pair<String, String>>() // (言語, 原文) Geminiへまとめて送る
+    private var lastCall = 0L
+    private var pausedUntil = 0L
 
     override fun onBind(i: Intent?) = null
 
@@ -71,6 +76,7 @@ class CaptionService : Service() {
         show("準備中…（初回は翻訳モデルのDLで数十秒）")
         running = true
         Thread { listenLoop() }.start()
+        if (geminiKey.isNotEmpty()) net.scheduleWithFixedDelay({ geminiTick() }, 1, 1, TimeUnit.SECONDS)
         return START_NOT_STICKY
     }
 
@@ -184,36 +190,83 @@ class CaptionService : Service() {
 
     private fun translate(lang: String, text: String) {
         if (lang == "ja") { add("[日] $text"); return }
-        if (geminiKey.isNotEmpty()) {
-            net.execute {
-                val ja = runCatching { gemini(text) }.getOrNull()
-                if (ja != null) add("[${label(lang)}] $ja") else mlkitTranslate(lang, text, "※Gemini失敗")
-            }
-        } else mlkitTranslate(lang, text, "")
+        if (geminiKey.isNotEmpty() && System.currentTimeMillis() > pausedUntil) {
+            synchronized(pending) { pending.add(lang to text) }
+        } else mlkitTranslate(lang, text, if (geminiKey.isEmpty()) "" else "※端末内")
     }
 
-    // Gemini（無料枠のAPIキー）：直前の文脈つきで、誤認識も補正させて訳す
+    // 無料枠の回数制限(1分あたり)に当たらないよう、約7秒ごとにまとめて1回だけ送る
+    private fun geminiTick() {
+        val now = System.currentTimeMillis()
+        if (now - lastCall < 7000) return
+        val batch = synchronized(pending) {
+            if (pending.isEmpty()) return
+            pending.toList().also { pending.clear() }
+        }
+        lastCall = now
+        val text = batch.joinToString(" ") { it.second }
+        val lang = batch.last().first
+        try {
+            add("[${label(lang)}] ${gemini(text)}")
+        } catch (e: Exception) {
+            val msg = e.message ?: e.javaClass.simpleName
+            if (msg.startsWith("HTTP 429")) pausedUntil = now + 60_000 // 上限→1分は端末内翻訳
+            add("⚠Gemini: ${msg.take(80)}")
+            batch.forEach { mlkitTranslate(it.first, it.second, "※端末内") }
+        }
+    }
+
+    // キーで使えるモデル一覧から、軽いflash系を自動で選ぶ（モデル名の変更に強くする）
+    private fun pickModel(): String {
+        geminiModel?.let { return it }
+        val c = URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200").openConnection() as HttpURLConnection
+        c.setRequestProperty("x-goog-api-key", geminiKey)
+        c.connectTimeout = 5000; c.readTimeout = 10000
+        if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode} ${errBody(c)}")
+        val arr = JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("models")
+        val names = (0 until arr.length()).map { arr.getJSONObject(it) }
+            .filter { m ->
+                val ms = m.optJSONArray("supportedGenerationMethods")
+                ms != null && (0 until ms.length()).any { ms.getString(it) == "generateContent" }
+            }
+            .map { it.getString("name").removePrefix("models/") }
+            .filter { it.contains("flash") && listOf("image", "tts", "audio", "live", "thinking", "exp").none { x -> it.contains(x) } }
+            .sortedDescending()
+        val pick = names.firstOrNull { it.contains("lite") && !it.contains("preview") }
+            ?: names.firstOrNull { !it.contains("preview") } ?: names.firstOrNull()
+            ?: throw RuntimeException("使えるflashモデルなし")
+        geminiModel = pick
+        add("✓Gemini: $pick")
+        return pick
+    }
+
+    private fun errBody(c: HttpURLConnection) = runCatching {
+        JSONObject(c.errorStream.bufferedReader().readText()).getJSONObject("error").getString("message")
+    }.getOrDefault("")
+
     private fun gemini(text: String): String {
+        val model = pickModel()
         val prompt = """以下は外国語ライブ配信（中国の露店・ショップの実況など）の音声認識結果です。
-認識ミスがあれば文脈から補正し、自然な日本語に訳してください。値段・数量・商品名は正確に。訳文のみを1〜2文で出力。
+認識ミスがあれば文脈から補正し、自然な日本語に訳してください。値段・数量・商品名は正確に。訳文のみを簡潔に出力。
 直前の発言: ${history.joinToString(" / ")}
 今回の発言: $text"""
         val body = JSONObject().put("contents", JSONArray().put(
             JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
         )).toString()
-        val c = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent")
+        val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
             .openConnection() as HttpURLConnection
         c.requestMethod = "POST"
-        c.connectTimeout = 5000; c.readTimeout = 10000
+        c.connectTimeout = 5000; c.readTimeout = 15000
         c.setRequestProperty("Content-Type", "application/json")
         c.setRequestProperty("x-goog-api-key", geminiKey)
         c.doOutput = true
         c.outputStream.use { it.write(body.toByteArray()) }
-        if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
+        if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode} ${errBody(c)}")
         val res = JSONObject(c.inputStream.bufferedReader().readText())
         history.addLast(text); while (history.size > 3) history.removeFirst()
-        return res.getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
-            .getJSONArray("parts").getJSONObject(0).getString("text").trim()
+        val parts = res.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+        return (0 until parts.length()).map { parts.getJSONObject(it) }
+            .filter { !it.optBoolean("thought") }.joinToString("") { it.optString("text") }.trim()
     }
 
     private fun mlkitTranslate(lang: String, text: String, note: String) {
