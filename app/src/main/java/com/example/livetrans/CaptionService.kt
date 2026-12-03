@@ -4,7 +4,9 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
@@ -17,9 +19,11 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
+import android.service.quicksettings.TileService
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
@@ -35,37 +39,47 @@ import com.k2fsa.sherpa.onnx.VadModelConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
  * 再生中アプリの音声 → VAD(区切り) → SenseVoice(言語自動判定+認識) → 翻訳(Gemini or ML Kit)
+ * 操作はすべてフローティング字幕の上のボタンで行う（⏸一時停止 / ⚙設定 / ✕終了）
  */
 class CaptionService : Service() {
+    companion object {
+        @Volatile var active = false
+        const val STOP = "stop"
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val net = Executors.newSingleThreadScheduledExecutor()
     private var projection: MediaProjection? = null
     @Volatile private var running = false
+    @Volatile private var paused = false
     private lateinit var wm: WindowManager
-    private lateinit var overlay: TextView
+    private var root: LinearLayout? = null
+    private lateinit var caption: TextView
     private val mlkit = HashMap<String, Translator>()
     private val lines = ArrayDeque<String>()
-    private val history = ArrayDeque<String>() // Geminiに渡す直前の文脈
+    private val history = ArrayDeque<String>()
     private var hearing = false
-    private var geminiKey = ""
     private var geminiModel: String? = null
-    private var useThinkOff = true // 「考える」処理を切って速くする（非対応モデルなら自動で外す）
-    private val pending = ArrayList<Pair<String, String>>() // (言語, 原文) Geminiへまとめて送る
+    private var thinkMode = 0 // 0=思考オフ(budget0) 1=思考少なめ(level) 2=指定なし。400が返ったら次へ
+    private val pending = ArrayList<Pair<String, String>>()
     private var lastCall = 0L
     private var pausedUntil = 0L
+
+    private val key get() = getSharedPreferences("cfg", MODE_PRIVATE).getString("gemini", "")!!.trim()
 
     override fun onBind(i: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == STOP) { stopSelf(); return START_NOT_STICKY }
         if (running || intent == null) return START_NOT_STICKY
         startForegroundNotice()
-        geminiKey = getSharedPreferences("cfg", MODE_PRIVATE).getString("gemini", "")!!.trim()
         val code = intent.getIntExtra("code", 0)
         @Suppress("DEPRECATION") val data = intent.getParcelableExtra<Intent>("data")!!
         projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data).apply {
@@ -74,31 +88,64 @@ class CaptionService : Service() {
             }, main)
         }
         showOverlay()
-        show("準備中…（初回は翻訳モデルのDLで数十秒）")
+        show("準備中…")
         running = true
+        active = true
+        refreshTile()
         Thread { listenLoop() }.start()
-        if (geminiKey.isNotEmpty()) net.scheduleWithFixedDelay({ geminiTick() }, 1, 1, TimeUnit.SECONDS)
+        net.scheduleWithFixedDelay({ geminiTick() }, 1, 1, TimeUnit.SECONDS)
         return START_NOT_STICKY
     }
+
+    private fun refreshTile() =
+        TileService.requestListeningState(this, ComponentName(this, TranslateTile::class.java))
 
     private fun startForegroundNotice() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("c", "ライブ翻訳", NotificationManager.IMPORTANCE_LOW))
+        val stopPi = PendingIntent.getService(
+            this, 0, Intent(this, CaptionService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE
+        )
         val n = Notification.Builder(this, "c")
             .setContentTitle("ライブ翻訳中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .addAction(Notification.Action.Builder(null, "終了", stopPi).build())
             .build()
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
+    // 字幕帯：右上に ⏸ ⚙ ✕、字幕部分をつかんで上下に移動
     @SuppressLint("ClickableViewAccessibility")
     private fun showOverlay() {
         wm = getSystemService(WindowManager::class.java)
-        overlay = TextView(this).apply {
+        fun btn(t: String, f: (TextView) -> Unit) = TextView(this).apply {
+            text = t; textSize = 18f; setTextColor(Color.WHITE)
+            setPadding(30, 6, 30, 6)
+            setOnClickListener { f(this) }
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            addView(btn("⏸") { b ->
+                paused = !paused
+                b.text = if (paused) "▶" else "⏸"
+                if (paused) { hearing = false; show("一時停止中（▶で再開）") } else render()
+            })
+            addView(btn("⚙") {
+                startActivity(Intent(this@CaptionService, SettingsActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            })
+            addView(btn("✕") { stopSelf() })
+        }
+        caption = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0xAA000000.toInt())
             textSize = 16f
-            setPadding(24, 16, 24, 16)
+            setPadding(24, 0, 24, 16)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xAA000000.toInt())
+            addView(bar); addView(caption)
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -109,17 +156,18 @@ class CaptionService : Service() {
         ).apply { gravity = Gravity.TOP; y = 300 }
         var startY = 0
         var touchY = 0f
-        overlay.setOnTouchListener { _, e ->
+        caption.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> { startY = lp.y; touchY = e.rawY }
                 MotionEvent.ACTION_MOVE -> {
                     lp.y = startY + (e.rawY - touchY).toInt()
-                    wm.updateViewLayout(overlay, lp)
+                    wm.updateViewLayout(box, lp)
                 }
             }
             true
         }
-        wm.addView(overlay, lp)
+        wm.addView(box, lp)
+        root = box
     }
 
     @SuppressLint("MissingPermission")
@@ -131,7 +179,7 @@ class CaptionService : Service() {
                 sileroVadModelConfig = SileroVadModelConfig(
                     model = "silero_vad.onnx",
                     minSilenceDuration = 0.3f,
-                    maxSpeechDuration = 8f, // 喋り続けても8秒で区切る
+                    maxSpeechDuration = 8f,
                 ),
                 numThreads = 1,
             ))
@@ -161,15 +209,16 @@ class CaptionService : Service() {
             .setBufferSizeInBytes(32000)
             .build()
         ar.startRecording()
-        show(if (geminiKey.isEmpty()) "聞き取り中…（翻訳：端末内）" else "聞き取り中…（翻訳：Gemini）")
+        show(if (key.isEmpty()) "聞き取り中…（翻訳：端末内）" else "聞き取り中…（翻訳：Gemini）")
 
         val buf = ShortArray(512)
         while (running) {
             val n = ar.read(buf, 0, buf.size)
             if (n <= 0) continue
+            if (paused) { vad.reset(); continue }
             vad.acceptWaveform(FloatArray(n) { buf[it] / 32768f })
             val speaking = vad.isSpeechDetected()
-            if (speaking != hearing) main.post { hearing = speaking; render() }
+            if (speaking != hearing) main.post { if (!paused) { hearing = speaking; render() } }
             while (!vad.empty()) {
                 val seg = vad.front(); vad.pop()
                 val s = asr.createStream()
@@ -179,10 +228,18 @@ class CaptionService : Service() {
                 s.release()
                 val lang = r.lang.replace(Regex("[<|>]"), "")
                 val text = r.text.trim()
-                if (text.length >= 2) translate(lang, text)
+                if (!isFiller(text)) translate(lang, text)
             }
         }
         ar.stop(); ar.release(); vad.release(); asr.release()
+    }
+
+    // 雑音や相づちの誤認識（Yeah. / 嗯 など）は出さない
+    private val fillers = setOf("yeah", "yes", "oh", "uh", "um", "hmm", "ok", "okay", "the", "嗯", "啊", "哦", "呃", "哈", "唉", "对")
+    private fun isFiller(t: String): Boolean {
+        val core = t.lowercase().replace(Regex("[\\p{P}\\s]"), "")
+        return core.length < 2 && !core.any { it.code > 0x2E80 } || core in fillers ||
+            core.all { it.toString() in fillers }
     }
 
     private fun label(lang: String) = when (lang) {
@@ -191,12 +248,12 @@ class CaptionService : Service() {
 
     private fun translate(lang: String, text: String) {
         if (lang == "ja") { add("[日] $text"); return }
-        if (geminiKey.isNotEmpty() && System.currentTimeMillis() > pausedUntil) {
+        if (key.isNotEmpty() && System.currentTimeMillis() > pausedUntil) {
             synchronized(pending) { pending.add(lang to text) }
-        } else mlkitTranslate(lang, text, if (geminiKey.isEmpty()) "" else "※端末内")
+        } else mlkitTranslate(lang, text, if (key.isEmpty()) "" else "※端末内")
     }
 
-    // 無料枠の回数制限(1分あたり)に当たらないよう、約7秒ごとにまとめて1回だけ送る
+    // 無料枠の回数制限に当たらないよう、約7秒ごとにまとめて1回だけ送る
     private fun geminiTick() {
         val now = System.currentTimeMillis()
         if (now - lastCall < 7000) return
@@ -210,19 +267,19 @@ class CaptionService : Service() {
         try {
             add("[${label(lang)}] ${gemini(text)}")
         } catch (e: Exception) {
-            val msg = if (e is java.net.SocketTimeoutException) "応答待ちタイムアウト(30秒)" else (e.message ?: e.javaClass.simpleName)
-            if (msg.startsWith("HTTP 429")) pausedUntil = now + 60_000 // 上限→1分は端末内翻訳
+            val msg = if (e is SocketTimeoutException) "応答待ちタイムアウト" else (e.message ?: e.javaClass.simpleName)
+            if (msg.startsWith("HTTP 429")) pausedUntil = now + 60_000
             add("⚠Gemini: ${msg.take(80)}")
             batch.forEach { mlkitTranslate(it.first, it.second, "※端末内") }
         }
     }
 
-    // キーで使えるモデル一覧から、軽いflash系を自動で選ぶ（モデル名の変更に強くする）
+    // キーで使えるモデル一覧から、軽いflash系を自動で選ぶ
     private fun pickModel(): String {
         geminiModel?.let { return it }
         val c = URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200").openConnection() as HttpURLConnection
-        c.setRequestProperty("x-goog-api-key", geminiKey)
-        c.connectTimeout = 5000; c.readTimeout = 10000
+        c.setRequestProperty("x-goog-api-key", key)
+        c.connectTimeout = 8000; c.readTimeout = 15000
         if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode} ${errBody(c)}")
         val arr = JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("models")
         val names = (0 until arr.length()).map { arr.getJSONObject(it) }
@@ -251,8 +308,11 @@ class CaptionService : Service() {
 認識ミスがあれば文脈から補正し、自然な日本語に訳してください。値段・数量・商品名は正確に。訳文のみを簡潔に出力。
 直前の発言: ${history.joinToString(" / ")}
 今回の発言: $text"""
-        val gen = JSONObject().put("maxOutputTokens", 300)
-        if (useThinkOff) gen.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        val gen = JSONObject().put("maxOutputTokens", 400)
+        when (thinkMode) {
+            0 -> gen.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            1 -> gen.put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+        }
         val body = JSONObject().put("contents", JSONArray().put(
             JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
         )).put("generationConfig", gen).toString()
@@ -261,14 +321,11 @@ class CaptionService : Service() {
         c.requestMethod = "POST"
         c.connectTimeout = 8000; c.readTimeout = 30000
         c.setRequestProperty("Content-Type", "application/json")
-        c.setRequestProperty("x-goog-api-key", geminiKey)
+        c.setRequestProperty("x-goog-api-key", key)
         c.doOutput = true
         c.outputStream.use { it.write(body.toByteArray()) }
-        if (c.responseCode == 400 && useThinkOff) {
-            val e = errBody(c)
-            if (e.contains("thinking", true)) { useThinkOff = false; return gemini(text) }
-            throw RuntimeException("HTTP 400 $e")
-        }
+        // そのモデルが受け付けない設定なら、次の設定で取り直す
+        if (c.responseCode == 400 && thinkMode < 2) { thinkMode++; return gemini(text) }
         if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode} ${errBody(c)}")
         val res = JSONObject(c.inputStream.bufferedReader().readText())
         history.addLast(text); while (history.size > 3) history.removeFirst()
@@ -299,23 +356,27 @@ class CaptionService : Service() {
     private fun add(s: String) = main.post {
         lines.addLast(s)
         while (lines.size > 3) lines.removeFirst()
-        render()
+        if (!paused) render()
     }
 
     private fun render() {
+        if (root == null) return
         val all = lines.toMutableList()
         if (hearing) all.add("🎙…")
-        overlay.text = all.joinToString("\n")
+        caption.text = all.joinToString("\n")
     }
 
-    private fun show(s: String) { main.post { overlay.text = s } }
+    private fun show(s: String) { main.post { if (root != null) caption.text = s } }
 
     override fun onDestroy() {
         running = false
+        active = false
         projection?.stop()
-        runCatching { wm.removeView(overlay) }
+        root?.let { runCatching { wm.removeView(it) } }
+        root = null
         mlkit.values.forEach { it.close() }
-        net.shutdown()
+        net.shutdownNow()
+        refreshTile()
         super.onDestroy()
     }
 }
