@@ -10,16 +10,18 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
-      - name: 音声認識ライブラリとモデルを取得
+      - name: 音声認識ライブラリとモデルを取得（ストリーミング中英・int8）
         run: |
           R=https://github.com/k2-fsa/sherpa-onnx/releases/download
-          mkdir -p app/libs app/src/main/assets/sv
+          M=sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16
+          mkdir -p app/libs app/src/main/assets/asr
           curl -fsSL -o app/libs/sherpa-onnx.aar $R/v2.0.3/sherpa-onnx-2.0.3.aar
-          curl -fsSL -o app/src/main/assets/silero_vad.onnx $R/asr-models/silero_vad.onnx
-          curl -fsSL $R/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2 | tar xj
-          cp sherpa-onnx-sense-voice-*/model.int8.onnx sherpa-onnx-sense-voice-*/tokens.txt app/src/main/assets/sv/
-          rm -rf app/src/main/assets/model-cn
-      - run: gradle assembleDebug
+          curl -fsSL $R/asr-models/$M.tar.bz2 | tar xj $M/encoder-epoch-99-avg-1.int8.onnx $M/decoder-epoch-99-avg-1.int8.onnx $M/joiner-epoch-99-avg-1.int8.onnx $M/tokens.txt
+          cp $M/encoder-epoch-99-avg-1.int8.onnx app/src/main/assets/asr/encoder.int8.onnx
+          cp $M/decoder-epoch-99-avg-1.int8.onnx app/src/main/assets/asr/decoder.int8.onnx
+          cp $M/joiner-epoch-99-avg-1.int8.onnx app/src/main/assets/asr/joiner.int8.onnx
+          cp $M/tokens.txt app/src/main/assets/asr/
+      - run: gradle assembleDebug && ls -l app/build/outputs/apk/debug/
       - name: スマホでDLできるようにReleaseへ載せる
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |

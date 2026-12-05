@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: sans-serif; background: #111; color: #eee; }
+  header { padding: 20px 20px 8px; font-size: 20px; font-weight: bold; }
+  .card { background: #1d1d1f; margin: 12px 16px; border-radius: 14px; padding: 16px; }
+  .row { display: flex; justify-content: space-between; align-items: center; }
+  .hint { color: #999; font-size: 13px; margin-top: 6px; line-height: 1.5; }
+  input[type=text] { width: 100%; box-sizing: border-box; margin-top: 10px; padding: 12px;
+    border-radius: 10px; border: 1px solid #333; background: #000; color: #eee; font-size: 15px; }
+  .seg { display: flex; gap: 8px; margin-top: 10px; }
+  .seg button { flex: 1; padding: 10px; border-radius: 10px; border: 1px solid #333;
+    background: #000; color: #ccc; font-size: 15px; }
+  .seg button.on { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+  .switch { width: 52px; height: 30px; border-radius: 15px; background: #444; position: relative; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px;
+    border-radius: 50%; background: #fff; transition: .2s; }
+  .switch.on { background: #2f6fed; }
+  .switch.on::after { left: 25px; }
+  .actions { display: flex; gap: 10px; margin: 20px 16px 32px; }
+  .actions button { flex: 1; padding: 14px; border-radius: 12px; border: 0; font-size: 16px; }
+  #save { background: #2f6fed; color: #fff; }
+  #cancel { background: #2a2a2c; color: #ddd; }
+  #preview { margin-top: 12px; background: rgba(0,0,0,.7); border-radius: 8px; padding: 10px; }
+</style>
+</head>
+<body>
+<header>ライブ翻訳の設定</header>
+
+<div class="card">
+  <div class="row"><b>Geminiで訳を補正</b><div id="useGemini" class="switch"></div></div>
+  <div class="hint">オン：まず端末内で即翻訳し、Geminiの訳が数秒以内に届いたら差し替えます（✦印）。<br>
+    オフ：端末内翻訳だけ。通信なし・最速。</div>
+  <input id="gemini" type="text" placeholder="Gemini APIキー" autocomplete="off" spellcheck="false">
+  <div class="hint">キーは aistudio.google.com/apikey で無料で作れます。</div>
+</div>
+
+<div class="card">
+  <b>字幕の行数</b>
+  <div class="seg" id="lines"><button data-v="1">1行</button><button data-v="2">2行</button><button data-v="3">3行</button></div>
+  <div class="hint">確定した訳を何行残すか。これとは別に、しゃべり途中の訳が「▸」で1行出ます。</div>
+</div>
+
+<div class="card">
+  <b>文字の大きさ</b>
+  <div class="seg" id="font"><button data-v="13">小</button><button data-v="15">中</button><button data-v="18">大</button></div>
+  <div id="preview">[中] この麺はひとつ10元です<br>▸ 辛さは選べ…</div>
+</div>
+
+<div class="actions"><button id="cancel">戻る</button><button id="save">保存</button></div>
+
+<script>
+  const s = JSON.parse(app.load());
+  const $ = id => document.getElementById(id);
+  $('gemini').value = s.gemini;
+  const sw = $('useGemini');
+  sw.classList.toggle('on', s.useGemini);
+  sw.onclick = () => sw.classList.toggle('on');
+  function seg(id, val, cb) {
+    const bs = [...$(id).children];
+    const pick = v => { bs.forEach(b => b.classList.toggle('on', +b.dataset.v === v)); s[id] = v; cb && cb(v); };
+    bs.forEach(b => b.onclick = () => pick(+b.dataset.v));
+    pick(val);
+  }
+  seg('lines', s.lines);
+  seg('font', s.font, v => $('preview').style.fontSize = v + 'px');
+  $('save').onclick = () => {
+    s.gemini = $('gemini').value.trim();
+    s.useGemini = sw.classList.contains('on');
+    app.save(JSON.stringify(s));
+  };
+  $('cancel').onclick = () => app.close();
+</script>
+</body>
+</html>
