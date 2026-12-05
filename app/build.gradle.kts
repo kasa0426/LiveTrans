@@ -26,6 +26,13 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     androidResources { noCompress += listOf("onnx") }
+    // 容量削減：ネイティブライブラリを圧縮して格納し、使わないものは入れない
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += listOf("**/libsherpa-onnx-c-api.so", "**/libsherpa-onnx-cxx-api.so")
+        }
+    }
 }
 
 dependencies {
