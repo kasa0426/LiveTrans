@@ -29,27 +29,31 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
-import com.k2fsa.sherpa.onnx.EndpointConfig
-import com.k2fsa.sherpa.onnx.EndpointRule
-import com.k2fsa.sherpa.onnx.OnlineModelConfig
-import com.k2fsa.sherpa.onnx.OnlineRecognizer
-import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
 /**
- * 案A：ストリーミング認識（中国語・英語）→ 端末内翻訳で即表示 →（任意）Geminiの訳で後から上書き
- * ・しゃべっている途中の訳を「▸」行にリアルタイム表示
- * ・確定した行は最新N行だけ残し、古いものは捨てる（遅れをためない）
+ * 高精度版：SenseVoice（多言語・自動判定）で一文ずつ認識 → 端末内翻訳で即表示 →（任意）Geminiの訳で上書き
+ * ・音声モデル(約230MB)は初回だけダウンロード（アプリ本体を軽くするため）
+ * ・遅れをためない：最新N行だけ表示、Geminiが混んでいたら古い発言は送らない
  */
 class CaptionService : Service() {
     companion object {
         @Volatile var active = false
         const val STOP = "stop"
+        private const val BASE = "https://github.com/kasa0426/LiveTrans/releases/download/models/"
+        private val MODEL_FILES = listOf("model.int8.onnx", "tokens.txt")
     }
 
     private class Line(val id: Int, val lang: String, var text: String)
@@ -64,8 +68,7 @@ class CaptionService : Service() {
     private lateinit var caption: TextView
     private val mlkit = HashMap<String, Translator>()
     private val lines = ArrayDeque<Line>()
-    private var live = ""          // しゃべり途中の訳
-    private var liveSeq = 0        // 古い途中訳が後から届いても無視するための番号
+    private var hearing = false
     private var lineId = 0
     private val history = ArrayDeque<String>()
     @Volatile private var geminiBusy = false
@@ -130,7 +133,7 @@ class CaptionService : Service() {
             addView(btn("⏸") { b ->
                 paused = !paused
                 b.text = if (paused) "▶" else "⏸"
-                live = ""
+                hearing = false
                 if (paused) show("一時停止中（▶で再開）") else render()
             })
             addView(btn("⚙") {
@@ -165,7 +168,7 @@ class CaptionService : Service() {
                     lp.y = startY + (e.rawY - touchY).toInt()
                     wm.updateViewLayout(box, lp)
                 }
-                MotionEvent.ACTION_UP -> prefs.edit().putInt("y", lp.y).apply() // 位置を覚える
+                MotionEvent.ACTION_UP -> prefs.edit().putInt("y", lp.y).apply()
             }
             true
         }
@@ -173,33 +176,77 @@ class CaptionService : Service() {
         root = box
     }
 
+    // 初回だけ音声モデルをダウンロード（進み具合を字幕帯に表示）
+    private fun ensureModel(): File? {
+        val dir = File(filesDir, "sv").apply { mkdirs() }
+        for (name in MODEL_FILES) {
+            val f = File(dir, name)
+            if (f.exists() && f.length() > 0) continue
+            show("初回のみ：音声モデルをダウンロード中…（約230MB、Wi-Fi推奨）")
+            val tmp = File(dir, "$name.part")
+            try {
+                val c = URL(BASE + name).openConnection() as HttpURLConnection
+                c.connectTimeout = 15000; c.readTimeout = 30000
+                c.instanceFollowRedirects = true
+                if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
+                val total = c.contentLengthLong
+                var done = 0L
+                var lastPct = -1
+                c.inputStream.use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 16)
+                        while (running) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                            if (pct != lastPct && pct % 2 == 0) {
+                                lastPct = pct
+                                show("初回のみ：音声モデルをダウンロード中… $pct%（${done shr 20}MB）")
+                            }
+                        }
+                    }
+                }
+                if (!running) { tmp.delete(); return null }
+                if (total > 0 && done != total) throw RuntimeException("途中で切れました")
+                tmp.renameTo(f)
+            } catch (e: Exception) {
+                tmp.delete()
+                show("ダウンロード失敗：${e.message}\n✕で閉じて、通信を確認してからもう一度開始してください")
+                return null
+            }
+        }
+        return dir
+    }
+
     @SuppressLint("MissingPermission")
     private fun listenLoop() {
-        val dir = "asr"
-        val asr = try {
-            OnlineRecognizer(assets, OnlineRecognizerConfig(
-                modelConfig = OnlineModelConfig(
-                    transducer = OnlineTransducerModelConfig(
-                        encoder = "$dir/encoder.int8.onnx",
-                        decoder = "$dir/decoder.int8.onnx",
-                        joiner = "$dir/joiner.int8.onnx",
-                    ),
+        val dir = ensureModel() ?: return
+        show("音声モデルを読み込み中…")
+        val vad: Vad
+        val asr: OfflineRecognizer
+        try {
+            vad = Vad(assets, VadModelConfig(
+                sileroVadModelConfig = SileroVadModelConfig(
+                    model = "silero_vad.onnx",
+                    minSilenceDuration = 0.25f,
+                    maxSpeechDuration = 4f, // しゃべり続けても4秒で区切る
+                ),
+                numThreads = 1,
+            ))
+            asr = OfflineRecognizer(null, OfflineRecognizerConfig(
+                modelConfig = OfflineModelConfig(
+                    senseVoice = OfflineSenseVoiceModelConfig(model = "$dir/model.int8.onnx", language = "auto"),
                     tokens = "$dir/tokens.txt",
-                    modelType = "zipformer",
-                    numThreads = 2,
-                ),
-                // 0.8秒黙ったら確定。しゃべり続けても6秒で強制的に区切る
-                endpointConfig = EndpointConfig(
-                    rule1 = EndpointRule(false, 2.0f, 0f),
-                    rule2 = EndpointRule(true, 0.8f, 0f),
-                    rule3 = EndpointRule(false, 0f, 6f),
-                ),
-                enableEndpoint = true,
+                    numThreads = 4,
+                )
             ))
         } catch (e: Throwable) {
-            show("音声モデルの読み込みに失敗: ${e.message}"); return
+            // ファイルが壊れている可能性 → 次回取り直す
+            File(dir, "model.int8.onnx").delete()
+            show("音声モデルの読み込みに失敗: ${e.message}\nもう一度開始すると取り直します"); return
         }
-        val stream = asr.createStream()
 
         val cfg = AudioPlaybackCaptureConfiguration.Builder(projection!!)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -218,39 +265,29 @@ class CaptionService : Service() {
         ar.startRecording()
         show(if (key.isEmpty()) "聞き取り中…（翻訳：端末内）" else "聞き取り中…（翻訳：端末内→Geminiで補正）")
 
-        val buf = ShortArray(1600) // 0.1秒ずつ
-        var lastPartial = ""
-        var lastPartialAt = 0L
+        val buf = ShortArray(512)
         while (running) {
             val n = ar.read(buf, 0, buf.size)
             if (n <= 0) continue
-            if (paused) { asr.reset(stream); lastPartial = ""; continue }
-            stream.acceptWaveform(FloatArray(n) { buf[it] / 32768f }, 16000)
-            while (asr.isReady(stream)) asr.decode(stream)
-            val text = clean(asr.getResult(stream).text)
-            if (asr.isEndpoint(stream)) {
-                asr.reset(stream)
-                lastPartial = ""
-                if (!isFiller(text)) commit(text) else main.post { live = ""; render() }
-            } else if (text != lastPartial && System.currentTimeMillis() - lastPartialAt > 500) {
-                // しゃべり途中も0.5秒ごとに訳して表示
-                lastPartial = text
-                lastPartialAt = System.currentTimeMillis()
-                if (text.length >= 2) translateLive(text)
+            if (paused) { vad.reset(); continue }
+            vad.acceptWaveform(FloatArray(n) { buf[it] / 32768f })
+            val speaking = vad.isSpeechDetected()
+            if (speaking != hearing) main.post { if (!paused) { hearing = speaking; render() } }
+            while (!vad.empty()) {
+                val seg = vad.front(); vad.pop()
+                if (!vad.empty()) continue // 処理が追いつかないときは古い区切りを捨てて最新を優先
+                val s = asr.createStream()
+                s.acceptWaveform(seg.samples, 16000)
+                asr.decode(s)
+                val r = asr.getResult(s)
+                s.release()
+                val lang = r.lang.replace(Regex("[<|>]"), "")
+                val text = r.text.trim()
+                if (!isFiller(text)) commit(lang, text)
             }
         }
-        ar.stop(); ar.release(); stream.release(); asr.release()
+        ar.stop(); ar.release(); vad.release(); asr.release()
     }
-
-    private fun clean(t: String): String {
-        val s = t.trim()
-        // 英語は大文字で返るので小文字に。中国語の間の空白は詰める
-        return if (s.any { it.code > 0x2E80 }) s.replace(Regex("(?<=[\\u2E80-\\uFFFF]) (?=[\\u2E80-\\uFFFF])"), "")
-        else s.lowercase()
-    }
-
-    private fun langOf(t: String) = if (t.any { it.code > 0x2E80 }) "zh" else "en"
-    private fun label(lang: String) = if (lang == "zh") "中" else "英"
 
     private val fillers = setOf("yeah", "yes", "oh", "uh", "um", "hmm", "ok", "okay", "the", "嗯", "啊", "哦", "呃", "哈", "唉", "对")
     private fun isFiller(t: String): Boolean {
@@ -259,28 +296,29 @@ class CaptionService : Service() {
             core in fillers || core.all { it.toString() in fillers }
     }
 
-    private fun translator(lang: String): Translator = mlkit.getOrPut(lang) {
-        Translation.getClient(TranslatorOptions.Builder()
-            .setSourceLanguage(if (lang == "zh") TranslateLanguage.CHINESE else TranslateLanguage.ENGLISH)
-            .setTargetLanguage(TranslateLanguage.JAPANESE).build())
+    private fun label(lang: String) = when (lang) {
+        "zh" -> "中"; "yue" -> "粤"; "en" -> "英"; "ko" -> "韓"; "ja" -> "日"; else -> lang
     }
 
-    private fun translateLive(text: String) = main.post {
-        val seq = ++liveSeq
-        val t = translator(langOf(text))
-        t.downloadModelIfNeeded().continueWithTask { t.translate(text) }
-            .addOnSuccessListener { if (seq == liveSeq && !paused) { live = it; render() } }
+    private fun translator(lang: String): Translator {
+        val src = when (lang) {
+            "en" -> TranslateLanguage.ENGLISH
+            "ko" -> TranslateLanguage.KOREAN
+            else -> TranslateLanguage.CHINESE
+        }
+        return mlkit.getOrPut(src) {
+            Translation.getClient(TranslatorOptions.Builder()
+                .setSourceLanguage(src).setTargetLanguage(TranslateLanguage.JAPANESE).build())
+        }
     }
 
-    // 発言が確定したら：端末内翻訳ですぐ出す → Geminiの訳が来たら同じ行を差し替え
-    private fun commit(text: String) = main.post {
-        liveSeq++ // 途中訳の遅れて届く分は捨てる
-        live = ""
-        val lang = langOf(text)
-        val line = Line(++lineId, lang, "…")
+    // 一文確定 → 端末内翻訳ですぐ出す → Geminiの訳が来たら同じ行を差し替え
+    private fun commit(lang: String, text: String) = main.post {
+        val line = Line(++lineId, lang, if (lang == "ja") text else "…")
         lines.addLast(line)
         while (lines.size > maxLines) lines.removeFirst()
         render()
+        if (lang == "ja") return@post
         val t = translator(lang)
         t.downloadModelIfNeeded().continueWithTask { t.translate(text) }
             .addOnSuccessListener { if (line.text == "…") { line.text = it; render() } }
@@ -290,7 +328,7 @@ class CaptionService : Service() {
 
     private fun askGemini(line: Line, text: String) {
         val k = key
-        if (k.isEmpty() || geminiBusy || System.currentTimeMillis() < pausedUntil) return // 混んでいたら待たずに諦める
+        if (k.isEmpty() || geminiBusy || System.currentTimeMillis() < pausedUntil) return
         geminiBusy = true
         net.execute {
             try {
@@ -357,7 +395,7 @@ class CaptionService : Service() {
         val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
             .openConnection() as HttpURLConnection
         c.requestMethod = "POST"
-        c.connectTimeout = 5000; c.readTimeout = 8000 // 8秒で来なければ諦める（もう古い）
+        c.connectTimeout = 5000; c.readTimeout = 8000
         c.setRequestProperty("Content-Type", "application/json")
         c.setRequestProperty("x-goog-api-key", k)
         c.doOutput = true
@@ -374,9 +412,8 @@ class CaptionService : Service() {
     private fun render() {
         if (root == null || paused) return
         val out = lines.map { if (it.lang.isEmpty()) it.text else "[${label(it.lang)}] ${it.text}" }.toMutableList()
-        if (live.isNotEmpty()) out.add("▸ $live")
-        // 1行が長すぎると画面を埋めるので末尾60文字だけ
-        caption.text = out.joinToString("\n") { if (it.length > 60) "…" + it.takeLast(60) else it }
+        if (hearing) out.add("🎙…")
+        caption.text = out.joinToString("\n") { if (it.length > 70) "…" + it.takeLast(70) else it }
     }
 
     private fun show(s: String) { main.post { if (root != null) caption.text = s } }
