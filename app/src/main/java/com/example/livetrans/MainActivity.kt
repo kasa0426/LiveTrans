@@ -2,6 +2,9 @@ package com.example.livetrans
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -17,6 +20,7 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private val reqCapture = 1
     private var askedOverlay = false
+    private var waiting = false
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -25,11 +29,26 @@ class MainActivity : Activity() {
             Toast.makeText(this, "ライブ翻訳を終了しました", Toast.LENGTH_SHORT).show()
             finish(); return
         }
+        // 前回落ちていたら原因を表示（コピーしてClaudeに貼れる）
+        Crash.report(this)?.let { r ->
+            waiting = true
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("前回、異常終了しました")
+                .setMessage(r)
+                .setPositiveButton("コピーして開始") { _, _ ->
+                    getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("crash", r))
+                    Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
+                    waiting = false; next()
+                }
+                .setNegativeButton("閉じる") { _, _ -> finish() }
+                .setCancelable(false)
+                .show()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        if (!isFinishing) next()
+        if (!isFinishing && !waiting) next()
     }
 
     private fun next() {

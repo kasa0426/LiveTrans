@@ -85,6 +85,17 @@ class CaptionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) { stopSelf(); return START_NOT_STICKY }
         if (running || intent == null) return START_NOT_STICKY
+        try {
+            start(intent)
+        } catch (e: Throwable) {
+            Crash.save(this, "開始処理", e)
+            main.post { android.widget.Toast.makeText(this, "開始に失敗: ${e.message}", android.widget.Toast.LENGTH_LONG).show() }
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun start(intent: Intent) {
         startForegroundNotice()
         val code = intent.getIntExtra("code", 0)
         @Suppress("DEPRECATION") val data = intent.getParcelableExtra<Intent>("data")!!
@@ -98,8 +109,13 @@ class CaptionService : Service() {
         running = true
         active = true
         refreshTile()
-        Thread { listenLoop() }.start()
-        return START_NOT_STICKY
+        Thread {
+            // 裏の処理で例外が出てもアプリごと落とさず、字幕帯に原因を表示する
+            try { listenLoop() } catch (e: Throwable) {
+                Crash.save(this, "聞き取り処理", e)
+                show("エラー: ${e.javaClass.simpleName}: ${e.message}\n（この画面のスクショを送ってください）")
+            }
+        }.start()
     }
 
     private fun refreshTile() =
@@ -281,8 +297,8 @@ class CaptionService : Service() {
                 asr.decode(s)
                 val r = asr.getResult(s)
                 s.release()
-                val lang = r.lang.replace(Regex("[<|>]"), "")
-                val text = r.text.trim()
+                val lang = (r.lang ?: "").replace(Regex("[<|>]"), "")
+                val text = (r.text ?: "").trim()
                 if (!isFiller(text)) commit(lang, text)
             }
         }
