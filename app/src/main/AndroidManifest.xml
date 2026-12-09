@@ -27,7 +27,7 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
-        <service android:name=".AutoStartService" android:exported="false"
+        <service android:name=".AutoStartService" android:exported="true"
             android:label="ライブ翻訳（自動開始）"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

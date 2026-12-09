@@ -7,8 +7,8 @@ android {
         applicationId = "com.example.livetrans"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 7
+        versionName = "1.7"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     // 毎回同じ鍵で署名 → 次回から上書きインストールできる
