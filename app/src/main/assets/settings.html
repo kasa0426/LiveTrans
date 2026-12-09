@@ -40,6 +40,14 @@
 </div>
 
 <div class="card">
+  <div class="row"><b>YouTube・TikTokで自動開始</b><div id="autoStart" class="switch"></div></div>
+  <div class="hint">アプリを開くと共有の確認が自動で出ます。「開始」を押すだけで翻訳が始まります。</div>
+  <div class="row" style="margin-top:14px"><b>離れたら自動で終了</b><div id="autoStop" class="switch"></div></div>
+  <div class="hint">YouTube・TikTokから別のアプリに移って15秒たつと終了します。</div>
+  <div id="a11yBox" class="hint" style="margin-top:12px"></div>
+</div>
+
+<div class="card">
   <b>字幕の行数</b>
   <div class="seg" id="lines"><button data-v="1">1行</button><button data-v="2">2行</button><button data-v="3">3行</button></div>
   <div class="hint">表示する訳の行数。古い行から消えていきます。</div>
@@ -60,6 +68,19 @@
   const sw = $('useGemini');
   sw.classList.toggle('on', s.useGemini);
   sw.onclick = () => sw.classList.toggle('on');
+  ['autoStart', 'autoStop'].forEach(id => {
+    $(id).classList.toggle('on', s[id]);
+    $(id).onclick = () => $(id).classList.toggle('on');
+  });
+  window.refreshA11y = () => {
+    const on = app.a11yOn();
+    $('a11yBox').innerHTML = on
+      ? '✅ ユーザー補助：オン（自動開始が使えます）'
+      : '⚠ 自動開始には「ユーザー補助」で<b>ライブ翻訳（自動開始）</b>をオンにする必要があります。<br>' +
+        '<button id="openA11y" style="margin-top:8px;padding:10px 14px;border-radius:10px;border:0;background:#2f6fed;color:#fff;font-size:15px">ユーザー補助の設定を開く</button>';
+    const b = $('openA11y'); if (b) b.onclick = () => app.openA11y();
+  };
+  refreshA11y();
   function seg(id, val, cb) {
     const bs = [...$(id).children];
     const pick = v => { bs.forEach(b => b.classList.toggle('on', +b.dataset.v === v)); s[id] = v; cb && cb(v); };
@@ -71,6 +92,8 @@
   $('save').onclick = () => {
     s.gemini = $('gemini').value.trim();
     s.useGemini = sw.classList.contains('on');
+    s.autoStart = $('autoStart').classList.contains('on');
+    s.autoStop = $('autoStop').classList.contains('on');
     app.save(JSON.stringify(s));
   };
   $('cancel').onclick = () => app.close();
